@@ -1,12 +1,18 @@
 # ianautomat
 
-ianautomat runs a goal against the ChatGPT Responses API and saves the resulting notes, checklists, and calculators as native tools. The control center supports pause, resume, stop, step limits, local history, and sharing. Checklists and calculators can be used offline after creation. The goal composer uses the system keyboard, including dictation when enabled. In Shortcuts, ianautomat can open the app or return the latest goal log after device authentication.
+ianautomat runs a goal against the OpenAI Responses API and saves the resulting notes, checklists, and calculators as native tools. The control center supports pause, resume, stop, questions and replies, step limits, local history, and sharing. Goals can also produce an HTML document with local media playback. Checklists and calculators can be used offline after creation. The goal composer uses the system keyboard, including dictation when enabled. In Shortcuts, ianautomat can open the app or return the latest goal log after device authentication.
 
 Requires iOS 17.4 or later. This project is the iPhone counterpart to [fuba/anautomat](https://github.com/fuba/anautomat). This port uses the iOS app sandbox and public frameworks. Other apps' screens, arbitrary taps, floating controls, and Android's Starlark device APIs are unavailable. A goal that needs them stops with a blocked result. To chain ianautomat with actions from other apps, use the Shortcuts app.
 
+See the [anautomat v1.4 feature mapping](docs/upstream-v1.4.md) for the upstream changes reflected in this version.
+
 ## Account and data
 
-Use **Continue with ChatGPT** and approve ChatGPT plan usage. The app opens an iOS authentication session and accepts the OpenAI loopback callback only on the phone. It verifies the ID token and stores each registration in the device Keychain. Goals, generated tool titles, and requests are sent directly to OpenAI. Tool contents, completed checklist items, and local logs stay in the app's protected storage unless shared through iOS. The app uses Apple's operating-system cryptography and networking frameworks and has no third-party runtime dependencies.
+Use **Continue with ChatGPT** and approve ChatGPT plan usage. The app opens an iOS authentication session and accepts the OpenAI loopback callback only on the phone. It verifies the ID token and stores each registration in the device Keychain. Goals, generated tool titles, and requests are sent directly to OpenAI. Generated tool contents, titles, user replies and recognized screenshot text provide context to subsequent model requests. Goals, screenshots, tools and logs are saved in protected app storage. Share exports explicitly through iOS. Alternatively, choose **Use personal API key**. API keys are kept separately in Keychain and use OpenAI API billing. Leave the model ID blank to load available models, or enter a model ID for a key without model-list permission. Select the model on the main screen or in Settings.
+
+Attach a screenshot from Photos or Files to give the goal visual context. The app recognizes text on the device and sends an image when visual details are needed. Goals, replies and screenshot content go directly to OpenAI. Saved HTML documents can play user-selected local media inside native playback controls.
+
+The app uses Apple's operating-system cryptography and networking frameworks and has no third-party runtime dependencies.
 
 ## Build and test
 
@@ -19,7 +25,7 @@ xcodebuild -project ianautomat.xcodeproj -scheme ianautomat \
   -derivedDataPath build/ios-test -parallel-testing-enabled NO test
 ```
 
-The tests cover OAuth state and PKCE, a real loopback TCP callback, RS256 signature and OIDC claims, iOS Keychain storage, streaming completion, tool validation, arithmetic, history, the system authentication prompt, and draft recovery after relaunch. A signed-in ChatGPT session is required to verify real model selection and inference end to end.
+The tests cover OAuth state and PKCE, a real loopback TCP callback, RS256 signature and OIDC claims, iOS Keychain storage, streaming completion, tool validation, arithmetic, history, the system authentication prompt, and draft recovery after relaunch. A signed-in ChatGPT session or personal API key is required to verify real model selection and inference end to end.
 
 ## TestFlight
 

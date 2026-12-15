@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
 
 @main
 struct IanautomatApp: App {
@@ -13,6 +15,14 @@ struct ControlCenter: View {
     @State private var controller = GoalController()
     @State private var showingSettings = false
     @State private var showingPlan = false
+    @State private var showingAPI = false
+    @State private var pickingImage = false
+    @State private var photo: PhotosPickerItem?
+    @State private var pendingAPI = false
+    @State private var apiKey = ""
+    @State private var apiModel = ""
+    @State private var customModel = ""
+    @State private var answer = ""
     @AppStorage("acknowledgedChatGPTPlan") private var acknowledgedChatGPTPlan = false
     @FocusState private var editing: Bool
 
@@ -22,6 +32,23 @@ struct ControlCenter: View {
                 VStack(alignment: .leading, spacing: 24) {
                     composer
                     if !account.connected || account.models.isEmpty { connection }
+                    if let question = controller.current?.question, controller.current?.phase == .waiting {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(question).textSelection(.enabled)
+                            TextField("Your answer", text: $answer, axis: .vertical)
+                                .textFieldStyle(.roundedBorder)
+                                .accessibilityIdentifier("goal-answer")
+                            Button("Send answer") {
+                                editing = false
+                                controller.answer(answer, account: account)
+                                answer = ""
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                                      answer.utf8.count > 8_000 || !account.connected || account.busy ||
+                                      controller.importingImage || account.models.isEmpty)
+                        }
+                    }
                     if let error = controller.error {
                         Text(error).font(.footnote)
                     }
@@ -43,7 +70,25 @@ struct ControlCenter: View {
                     }.labelStyle(.iconOnly)
                 }
             }
-            .sheet(isPresented: $showingSettings) { settings }
+            .sheet(isPresented: $showingSettings, onDismiss: {
+                if pendingAPI { pendingAPI = false; showingAPI = true }
+            }) { settings }
+            .sheet(isPresented: $showingAPI, onDismiss: { apiKey = ""; apiModel = "" }) { apiSettings }
+            .fileImporter(isPresented: $pickingImage, allowedContentTypes: [.image]) { result in
+                if case .success(let url) = result {
+                    Task { await controller.attachImage { try await GoalScreenshot.read(url) } }
+                }
+            }
+            .onChange(of: photo) { _, item in
+                guard let item else { return }
+                Task {
+                    await controller.attachImage {
+                        guard let data = try await item.loadTransferable(type: Data.self) else { throw AppError.invalidImage }
+                        return try await GoalScreenshot.read(data)
+                    }
+                    photo = nil
+                }
+            }
             .alert("You’re using your ChatGPT plan", isPresented: $showingPlan) {
                 Button("Got it") { acknowledgedChatGPTPlan = true }
             } message: {
@@ -62,9 +107,10 @@ struct ControlCenter: View {
                 }
             }
             .navigationDestination(for: ToolRoute.self) { route in
-                if let artifact = controller.history.first(where: { $0.id == route.run })?
-                    .artifacts.first(where: { $0.id == route.artifact }) {
-                    ToolView(artifact: artifact) { controller.update($0, in: route.run) }
+                if let run = controller.history.first(where: { $0.id == route.run }),
+                   let artifact = run.artifacts.first(where: { $0.id == route.artifact }) {
+                    if artifact.kind == .html { HTMLToolView(artifact: artifact, screenshot: run.screenshot) }
+                    else { ToolView(artifact: artifact) { controller.update($0, in: route.run) } }
                 }
             }
         }
@@ -72,10 +118,10 @@ struct ControlCenter: View {
         .task {
             controller.load()
             account.load()
-            await account.reloadModels()
+            if !account.apiSelected || account.models.isEmpty { await account.reloadModels() }
         }
-        .onChange(of: account.connected, initial: true) { _, connected in
-            if connected && !acknowledgedChatGPTPlan { showingPlan = true }
+        .onChange(of: account.connected && !account.apiSelected, initial: true) { _, plan in
+            if plan && !acknowledgedChatGPTPlan { showingPlan = true }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { controller.pause() }
@@ -91,7 +137,7 @@ struct ControlCenter: View {
                 .padding(5)
                 .scrollContentBackground(.hidden)
                 .background(.background, in: .rect(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.secondary.opacity(0.35)))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.secondary.opacity(0.35)).allowsHitTesting(false))
                 .accessibilityLabel("Goal")
                 .accessibilityIdentifier("goal-editor")
                 .disabled(controller.active)
@@ -99,11 +145,31 @@ struct ControlCenter: View {
             if controller.draft.utf8.count > 16_000 {
                 Text("The goal is too long.").font(.footnote)
             }
+            HStack {
+                PhotosPicker(selection: $photo, matching: .images) {
+                    Label("Attach screenshot", systemImage: "photo")
+                }.disabled(!controller.canEditImage)
+                Button("Files", systemImage: "folder") { pickingImage = true }
+                    .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+                    .disabled(!controller.canEditImage)
+                if controller.importingImage { ProgressView() }
+                if controller.screenshot != nil {
+                    Button("Remove image", systemImage: "xmark") { controller.removeImage() }
+                        .labelStyle(.iconOnly).disabled(!controller.canEditImage)
+                }
+            }.font(.callout)
+            if let screenshot = controller.screenshot,
+               let image = UIImage(data: screenshot.jpeg) {
+                Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 150)
+                    .accessibilityLabel("Attached screenshot")
+            }
             if account.connected {
+                modelPicker
                 HStack {
-                    Text("Using ChatGPT plan").foregroundStyle(.secondary)
+                    Text(account.apiSelected ? "Using personal API key" : "Using ChatGPT plan").foregroundStyle(.secondary)
                     Spacer()
-                    Link("Manage usage", destination: usageURL)
+                    Link("Manage usage", destination: account.apiSelected ?
+                         URL(string: "https://platform.openai.com/usage")! : usageURL)
                 }
                 .font(.footnote)
             }
@@ -126,6 +192,7 @@ struct ControlCenter: View {
                 .accessibilityIdentifier("start-goal")
 
                 Button {
+                    answer = ""
                     controller.stop()
                 } label: {
                     Label("Stop", systemImage: "stop.fill").labelStyle(.iconOnly)
@@ -142,6 +209,7 @@ struct ControlCenter: View {
 
     private var primaryTitle: LocalizedStringKey {
         switch controller.current?.phase {
+        case .waiting: "Waiting for your answer"
         case .running: "Pause"
         case .paused: "Resume"
         case .limited: "Continue"
@@ -151,14 +219,15 @@ struct ControlCenter: View {
 
     private var primaryDisabled: Bool {
         if controller.current?.phase == .running { return false }
-        return !account.connected || account.models.isEmpty || account.busy ||
+        if controller.current?.phase == .waiting { return true }
+        return !account.connected || account.models.isEmpty || account.busy || controller.importingImage ||
             (!controller.active && !controller.canStart)
     }
 
     private var connection: some View {
         VStack(alignment: .leading, spacing: 10) {
             if !account.connected {
-                Text("Goal text and generated tool titles are sent to OpenAI using your ChatGPT plan.")
+                Text("Your goal, replies and attached screenshot content are sent to OpenAI.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 if account.busy {
@@ -174,6 +243,9 @@ struct ControlCenter: View {
                     .buttonStyle(.bordered)
                     .controlSize(.large)
                     .accessibilityIdentifier("connect-chatgpt")
+                    Button("Use personal API key") { showingAPI = true }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("configure-api")
                 }
             } else if account.busy {
                 ProgressView("Loading models…")
@@ -185,35 +257,88 @@ struct ControlCenter: View {
         }
     }
 
+    private var modelPicker: some View {
+        ModelChooser(account: account)
+            .disabled(controller.current?.phase == .running || account.busy || account.models.isEmpty)
+    }
+
+    private var apiSettings: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    SecureField("API key", text: $apiKey)
+                        .textContentType(.password)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("api-key")
+                    TextField("Model ID (optional)", text: $apiModel)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .accessibilityIdentifier("api-model")
+                    Text("API requests use your OpenAI API billing. An explicit model ID also works with keys that cannot list models.")
+                        .font(.footnote)
+                    if let error = account.error { Text(error).font(.footnote) }
+                    if account.busy { ProgressView("Connecting…") }
+                }
+            }
+            .navigationTitle("Personal API key")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { showingAPI = false }.disabled(account.busy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        Task {
+                            await account.configureAPI(key: apiKey, model: apiModel)
+                            if account.apiSelected && account.error == nil { showingAPI = false }
+                        }
+                    }
+                    .disabled(account.busy || !ModelCatalog.validKey(apiKey.trimmingCharacters(in: .whitespacesAndNewlines)))
+                }
+            }
+        }
+        .interactiveDismissDisabled(account.busy)
+    }
+
     private var settings: some View {
         NavigationStack {
             Form {
-                Section("ChatGPT") {
-                    if let profile = account.active, account.connected {
+                Section("Connection") {
+                    if account.apiSelected {
+                        Text("Using personal API key")
+                        TextField("Model ID", text: $customModel)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Button("Use model") { account.chooseAPIModel(customModel) }
+                            .disabled(!ModelCatalog.validID(customModel.trimmingCharacters(in: .whitespacesAndNewlines)))
+                        Button("Remove API key", role: .destructive) {
+                            account.forgetAPI()
+                            Task { await account.reloadModels() }
+                        }
+                    } else if let profile = account.active, account.connected {
                         Text(profile.label).textSelection(.enabled)
                         Button("Reconnect ChatGPT") { Task { await account.signIn(profile: profile) } }
-                        if !account.models.isEmpty {
-                            Picker("Model", selection: $account.selectedModel) {
-                                ForEach(account.models) { model in Text(model.displayName).tag(model.slug) }
-                            }
-                            Button("Reload models") { Task { await account.reloadModels() } }
-                        }
                         Link("Manage usage", destination: usageURL)
                         Button("Sign out", role: .destructive) { Task { await account.signOut() } }
-                            .disabled(controller.active)
                     }
-                    if !account.connected || account.models.isEmpty { connection }
-                    else if let error = account.error { Text(error).font(.footnote) }
-                    ForEach(account.saved.profiles.filter { $0.id != account.active?.id }) { profile in
+                    ForEach(account.saved.profiles.filter { $0.id != account.saved.active }) { profile in
                         Button(profile.label) { Task { await account.activate(profile) } }
-                            .disabled(controller.active)
                     }
-                    if !account.saved.profiles.isEmpty {
-                        Button("Add ChatGPT account") { Task { await account.signIn() } }
-                            .disabled(controller.active)
+                    if account.saved.api != nil && !account.apiSelected {
+                        Button("Use saved API key") { account.activateAPI() }
                     }
+                    Button("Use personal API key") { pendingAPI = true; showingSettings = false }
+                    Button("Continue with ChatGPT") { Task { await account.signIn(profile: account.active) } }
+                    if account.isSigningIn { Button("Cancel sign-in") { account.cancelSignIn() } }
+                    if let error = account.error { Text(error).font(.footnote) }
                 }
-                .disabled(controller.current?.phase == .running || (account.busy && account.connected))
+                .disabled(controller.active || (account.busy && !account.isSigningIn))
+
+                if account.connected {
+                    Section("Model") {
+                        modelPicker
+                        Button("Reload models") { Task { await account.reloadModels() } }
+                    }.disabled(controller.current?.phase == .running || account.busy)
+                }
 
                 Section("Goal") {
                     Stepper("Step limit \(controller.stepLimit)", value: $controller.stepLimit, in: 1...100)
@@ -364,6 +489,48 @@ private struct ToolView: View {
                 ShareLink(item: artifact.exportText) {
                     Label("Share tool", systemImage: "square.and.arrow.up").labelStyle(.iconOnly)
                 }
+            }
+        }
+    }
+}
+
+private struct ModelChooser: View {
+    let account: Account
+    @State private var presented = false
+    @State private var query = ""
+
+    var body: some View {
+        Button {
+            query = ""
+            presented = true
+        } label: {
+            Label(account.models.first { $0.slug == account.selectedModel }?.displayName ??
+                  account.selectedModel, systemImage: "chevron.up.chevron.down")
+                .multilineTextAlignment(.leading).frame(minHeight: 44)
+        }
+        .accessibilityIdentifier("model-picker")
+        .sheet(isPresented: $presented) {
+            NavigationStack {
+                List(account.models.filter { query.isEmpty || $0.slug.localizedCaseInsensitiveContains(query)
+                    || $0.displayName.localizedCaseInsensitiveContains(query) }) { model in
+                    Button {
+                        account.selectedModel = model.slug
+                        presented = false
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(model.displayName)
+                                if model.displayName != model.slug { Text(model.slug).foregroundStyle(.secondary) }
+                            }
+                            Spacer()
+                            if model.slug == account.selectedModel { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+                .searchable(text: $query)
+                .navigationTitle("Model")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("Cancel") { presented = false } }
             }
         }
     }

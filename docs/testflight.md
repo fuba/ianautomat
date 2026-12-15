@@ -11,6 +11,7 @@ The first command creates the archive, exports an internal-only IPA, and verifie
 
 After processing, assign the build and the intended Apple Account to an internal TestFlight group. Open the invitation or TestFlight on the iPhone using the invited account, then install and open ianautomat. Smoke test **Continue with ChatGPT**, choose a model, and run `Make a three-item packing checklist`. Check one item, relaunch the app, and confirm the saved tool and checked item appear in the run. See [Apple's internal TestFlight guide](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers).
 
-## Initial delivery
+## Internal builds
 
-Version 0.1.0, build 1. iPhone simulator tests and signed IPA verification were performed on Xcode 27.2. The first upload attempt reported that the App Store Connect record did not exist. TestFlight processing, tester assignment, installation on a physical iPhone, and authenticated inference are pending.
+- 0.1.0 (1) and (2) were uploaded for internal testing. Build 2 included the [response stream fix](response-stream.md).
+- 0.2.0 (3) includes the [anautomat v1.4 changes](upstream-v1.4.md). On 2026-12-15 the distribution signature and entitlements passed verification. Xcode confirmed upload and processing started at 19:17 JST. The internal group showed Testing on December 16. Authenticated inference on a physical device remains unverified.

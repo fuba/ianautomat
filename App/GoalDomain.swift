@@ -8,6 +8,11 @@ enum AppError: LocalizedError, Equatable {
     case noModels
     case badResponse
     case interrupted
+    case incomplete
+    case refused
+    case unexpectedContentType
+    case invalidStreamEvent
+    case emptyModelOutput
     case busy
     case invalidTool
     case invalidNumbers
@@ -16,6 +21,9 @@ enum AppError: LocalizedError, Equatable {
     case timedOut
     case http(Int)
     case usageLimit
+    case connectionChanged
+    case invalidConnection
+    case invalidImage
 
     var errorDescription: String? {
         switch self {
@@ -26,6 +34,11 @@ enum AppError: LocalizedError, Equatable {
         case .noModels: String(localized: "No models are available for this account.")
         case .badResponse: String(localized: "The server returned an invalid response.")
         case .interrupted: String(localized: "The response stream was interrupted.")
+        case .incomplete: String(localized: "The model response did not finish.")
+        case .refused: String(localized: "The model declined to complete this goal.")
+        case .unexpectedContentType: String(localized: "OpenAI did not return a response stream.")
+        case .invalidStreamEvent: String(localized: "The response stream contained an invalid event.")
+        case .emptyModelOutput: String(localized: "The model completed without returning an action.")
         case .busy: String(localized: "Another connection operation is in progress.")
         case .invalidTool: String(localized: "The model returned an unsupported action or tool.")
         case .invalidNumbers: String(localized: "Enter valid numbers and avoid dividing by zero.")
@@ -34,6 +47,9 @@ enum AppError: LocalizedError, Equatable {
         case .timedOut: String(localized: "ChatGPT sign-in timed out.")
         case .http(let code): String(localized: "OpenAI returned HTTP \(code).")
         case .usageLimit: String(localized: "ChatGPT plan usage is unavailable or has reached its limit.")
+        case .connectionChanged: String(localized: "The connection or model changed. Resume with the selected connection.")
+        case .invalidConnection: String(localized: "Enter a valid API key and model ID.")
+        case .invalidImage: String(localized: "Choose an image up to 20 MB.")
         }
     }
 
@@ -85,10 +101,11 @@ enum Calculation: String, Codable, CaseIterable {
 
 struct Artifact: Codable, Identifiable, Equatable {
     enum Kind: String, Codable {
-        case note, checklist, calculator
+        case note, checklist, calculator, html
 
         var title: String {
             switch self {
+            case .html: String(localized: "HTML document")
             case .note: String(localized: "Note")
             case .checklist: String(localized: "Checklist")
             case .calculator: String(localized: "Calculator")
@@ -97,6 +114,7 @@ struct Artifact: Codable, Identifiable, Equatable {
 
         var icon: String {
             switch self {
+            case .html: "doc.richtext"
             case .note: "doc.text"
             case .checklist: "checklist"
             case .calculator: "plus.forwardslash.minus"
@@ -122,7 +140,7 @@ struct Artifact: Codable, Identifiable, Equatable {
 }
 
 struct GoalAction: Decodable {
-    enum Kind: String, Decodable { case note, checklist, calculator, done, blocked }
+    enum Kind: String, Decodable { case note, checklist, calculator, html, ask_user, inspect_screen, done, blocked }
 
     let action: Kind
     let title: String
@@ -144,6 +162,15 @@ struct GoalAction: Decodable {
             guard !result.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw AppError.invalidTool
             }
+        case .ask_user:
+            guard !result.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  result.message.count <= 500 else { throw AppError.invalidTool }
+        case .inspect_screen: break
+        case .html:
+            _ = try HTMLDocument.validate(result.body)
+            guard !result.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw AppError.invalidTool
+            }
         case .note, .checklist, .calculator:
             guard !result.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   result.artifact != nil else { throw AppError.invalidTool }
@@ -153,6 +180,8 @@ struct GoalAction: Decodable {
 
     var artifact: Artifact? {
         switch action {
+        case .html:
+            Artifact(kind: .html, title: title, body: body)
         case .note where !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
             Artifact(kind: .note, title: title, body: body)
         case .checklist where !items.isEmpty:
@@ -168,13 +197,14 @@ struct GoalAction: Decodable {
 
 struct GoalRun: Codable, Identifiable, Equatable {
     enum Phase: String, Codable {
-        case running, paused, limited, stopped, completed, blocked
+        case running, paused, limited, waiting, stopped, completed, blocked
 
         var resumable: Bool { self == .paused || self == .limited }
-        var active: Bool { self == .running || resumable }
+        var active: Bool { self == .running || self == .waiting || resumable }
 
         var title: String {
             switch self {
+            case .waiting: String(localized: "Waiting for your answer")
             case .running: String(localized: "Running")
             case .paused: String(localized: "Paused")
             case .limited: String(localized: "Step limit reached")
@@ -193,11 +223,58 @@ struct GoalRun: Codable, Identifiable, Equatable {
     var tokens = 0
     var artifacts: [Artifact] = []
     var logs: [String] = []
+    var question: String?
+    var dialogue: [GoalExchange]?
+    var screenshot: GoalScreenshot?
+    var imageRequested: Bool?
+
+    var needsImage: Bool { screenshot.map { $0.needsImage || imageRequested == true } ?? false }
+
+    mutating func apply(_ action: GoalAction) throws {
+        if let artifact = action.artifact {
+            guard artifacts.count < 32 else { throw AppError.invalidTool }
+            if !artifacts.contains(where: { $0.kind == artifact.kind && $0.title == artifact.title }) {
+                artifacts.append(artifact)
+                logs.append(String(localized: "Created \(artifact.title)"))
+            }
+        }
+        if !action.message.isEmpty { logs.append(action.message) }
+        switch action.action {
+        case .ask_user:
+            question = action.message
+            phase = .waiting
+        case .inspect_screen:
+            guard screenshot != nil, !needsImage else { throw AppError.invalidTool }
+            imageRequested = true
+        case .html: phase = .completed
+        case .done: phase = .completed
+        case .blocked: phase = .blocked
+        default: break
+        }
+    }
+
+    mutating func answer(_ text: String) throws {
+        let reply = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard phase == .waiting, let question, !reply.isEmpty, reply.utf8.count <= 8_000 else {
+            throw AppError.invalidTool
+        }
+        var exchanges = dialogue ?? []
+        exchanges.append(GoalExchange(question: question, answer: reply))
+        dialogue = exchanges
+        logs.append(String(localized: "Your answer: \(reply)"))
+        self.question = nil
+        phase = .paused
+    }
 
     var transcript: String {
         ([goal, phase.title, String(localized: "Steps \(steps) · Tokens \(tokens)")] + logs)
             .joined(separator: "\n")
     }
+}
+
+struct GoalExchange: Codable, Equatable {
+    let question: String
+    let answer: String
 }
 
 struct Workspace {
