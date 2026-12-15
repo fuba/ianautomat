@@ -161,11 +161,7 @@ enum OpenAI {
                 retryAfter: http.value(forHTTPHeaderField: "Retry-After").flatMap(retryAfter)
             )
         }
-        guard http.mimeType == "text/event-stream" else {
-            throw ResponseFailure(status: http.statusCode, requestID: requestID, fields: nil,
-                                  reason: .unexpectedContentType)
-        }
-        var stream = ResponseStream(requestID: requestID)
+        var stream = ResponseBody(status: http.statusCode, mime: http.mimeType, requestID: requestID)
         var size = 0
         for try await byte in bytes {
             if size.isMultiple(of: 4096) { try Task.checkCancellation() }
@@ -209,6 +205,7 @@ struct ResponseFailure: LocalizedError {
     let parameter: String?
     let retryAfter: TimeInterval?
     private let reason: AppError?
+    private let mediaType: String?
 
     init(status: Int, requestID: String?, body: Data, retryAfter: TimeInterval? = nil) {
         let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
@@ -217,13 +214,14 @@ struct ResponseFailure: LocalizedError {
     }
 
     init(status: Int? = nil, requestID: String?, fields: [String: Any]?,
-         retryAfter: TimeInterval? = nil, reason: AppError? = nil) {
+         retryAfter: TimeInterval? = nil, reason: AppError? = nil, mediaType: String? = nil) {
         self.status = status
         self.requestID = Self.label(requestID, pattern: /req_[A-Za-z0-9_-]+/)
         code = Self.label(fields?["code"] as? String, pattern: /[a-z][a-z0-9_]*/)
         parameter = Self.label(fields?["param"] as? String, pattern: /[a-z][a-zA-Z0-9_.\[\]]*/)
         self.retryAfter = retryAfter
         self.reason = reason
+        self.mediaType = mediaType
     }
 
     var retryable: Bool {
@@ -248,7 +246,7 @@ struct ResponseFailure: LocalizedError {
         default:
             summary = reason?.localizedDescription ?? String(localized: "OpenAI could not complete this request.")
         }
-        let details = [status.map { "HTTP \($0)" }, code, parameter, requestID].compactMap { $0 }
+        let details = [status.map { "HTTP \($0)" }, mediaType, code, parameter, requestID].compactMap { $0 }
         return details.isEmpty ? summary : summary + " [" + details.joined(separator: " · ") + "]"
     }
 
@@ -256,6 +254,78 @@ struct ResponseFailure: LocalizedError {
         guard let value, value.utf8.count <= 128,
               value.wholeMatch(of: pattern) != nil else { return nil }
         return value
+    }
+}
+
+// Some gateways preserve the SSE bytes but replace or omit the media type.
+struct ResponseBody {
+    private enum Format { case unknown, events, json }
+    private var format = Format.unknown
+    private var buffer = Data()
+    private var events: ResponseStream
+    private let status: Int
+    private let mime: String?
+    private let requestID: String?
+
+    init(status: Int, mime: String?, requestID: String?) {
+        self.status = status
+        self.mime = mime
+        self.requestID = requestID
+        events = ResponseStream(requestID: requestID)
+    }
+
+    var completed: Bool { events.completed }
+
+    private var unexpected: ResponseFailure {
+        let known = ["text/html", "text/plain", "application/json", "application/octet-stream", "text/event-stream"]
+        let label = mime.map { known.contains($0) ? $0 : "other" } ?? "missing Content-Type"
+        return ResponseFailure(status: status, requestID: requestID, fields: nil,
+                               reason: .unexpectedContentType, mediaType: label)
+    }
+
+    mutating func receive(_ byte: UInt8) throws {
+        switch format {
+        case .events: try events.receive(byte)
+        case .json: buffer.append(byte)
+        case .unknown:
+            if buffer.isEmpty && [9, 10, 13, 32].contains(byte) { return }
+            buffer.append(byte)
+            if buffer.count <= 3 && [UInt8](arrayLiteral: 0xef, 0xbb, 0xbf).starts(with: buffer) {
+                if buffer.count == 3 { buffer.removeAll() }
+                return
+            }
+            if byte == 123 && buffer.count == 1 { format = .json; return }
+            let prefixes = [":", "event:", "data:", "id:", "retry:"]
+            if prefixes.contains(where: { buffer.elementsEqual($0.utf8) }) {
+                format = .events
+                for value in buffer { try events.receive(value) }
+                buffer.removeAll()
+            } else if !prefixes.contains(where: { $0.utf8.starts(with: buffer) }) {
+                throw unexpected
+            }
+        }
+    }
+
+    func result() throws -> ResponseResult {
+        switch format {
+        case .unknown:
+            if mime == "text/event-stream" { throw AppError.interrupted }
+            throw unexpected
+        case .events: return try events.result()
+        case .json:
+            guard let object = (try? JSONSerialization.jsonObject(with: buffer)) as? [String: Any] else {
+                throw unexpected
+            }
+            if let error = object["error"] as? [String: Any] {
+                throw ResponseFailure(status: status, requestID: requestID, fields: error)
+            }
+            guard object["object"] as? String == "response" else { throw unexpected }
+            switch object["status"] as? String {
+            case "completed": return try ResponseStream.output(object)
+            case "incomplete": throw AppError.incomplete
+            default: throw unexpected
+            }
+        }
     }
 }
 
@@ -306,17 +376,8 @@ struct ResponseStream {
         let response = event["response"] as? [String: Any]
         switch type {
         case "response.completed":
-            guard response?["status"] as? String == "completed",
-                  let messages = response?["output"] as? [[String: Any]] else { throw AppError.invalidStreamEvent }
-            let content = messages.filter { $0["type"] as? String == "message" && $0["role"] as? String == "assistant" }
-                .flatMap { $0["content"] as? [[String: Any]] ?? [] }
-            if content.contains(where: { $0["type"] as? String == "refusal" }) { throw AppError.refused }
-            let text = content.filter { $0["type"] as? String == "output_text" }
-                .compactMap { $0["text"] as? String }.joined()
-            guard !text.isEmpty else { throw AppError.emptyModelOutput }
-            let usage = response?["usage"] as? [String: Any]
-            let tokens = (usage?["total_tokens"] as? Int).flatMap { (0...10_000_000).contains($0) ? $0 : nil }
-            final = ResponseResult(text: text, tokens: tokens)
+            guard let response else { throw AppError.invalidStreamEvent }
+            final = try Self.output(response)
         case "error", "response.failed":
             let fields = response?["error"] as? [String: Any] ?? event["error"] as? [String: Any] ?? event
             throw ResponseFailure(requestID: requestID, fields: fields)
@@ -325,6 +386,20 @@ struct ResponseStream {
         default:
             break
         }
+    }
+
+    static func output(_ response: [String: Any]) throws -> ResponseResult {
+        guard response["status"] as? String == "completed",
+              let messages = response["output"] as? [[String: Any]] else { throw AppError.invalidStreamEvent }
+        let content = messages.filter { $0["type"] as? String == "message" && $0["role"] as? String == "assistant" }
+            .flatMap { $0["content"] as? [[String: Any]] ?? [] }
+        if content.contains(where: { $0["type"] as? String == "refusal" }) { throw AppError.refused }
+        let text = content.filter { $0["type"] as? String == "output_text" }
+            .compactMap { $0["text"] as? String }.joined()
+        guard !text.isEmpty else { throw AppError.emptyModelOutput }
+        let usage = response["usage"] as? [String: Any]
+        let tokens = (usage?["total_tokens"] as? Int).flatMap { (0...10_000_000).contains($0) ? $0 : nil }
+        return ResponseResult(text: text, tokens: tokens)
     }
 
     func result() throws -> ResponseResult {

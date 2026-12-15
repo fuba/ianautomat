@@ -14,4 +14,4 @@ After processing, assign the build and the intended Apple Account to an internal
 ## Internal builds
 
 - 0.1.0 (1) and (2) were uploaded for internal testing. Build 2 included the [response stream fix](response-stream.md).
-- 0.2.0 (3) includes the [anautomat v1.4 changes](upstream-v1.4.md). On 2026-12-15 the distribution signature and entitlements passed verification. Xcode confirmed upload and processing started at 19:17 JST. Assignment to the internal group and testing on a physical device are pending.
+- 0.2.0 (3) includes the [anautomat v1.4 changes](upstream-v1.4.md). On 2026-12-15 the distribution signature and entitlements passed verification. Xcode confirmed upload and processing started at 19:17 JST. The internal group showed Testing on December 16. Authenticated inference on a physical device remains unverified.
