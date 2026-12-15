@@ -4,6 +4,7 @@ import Security
 struct SavedAccounts: Codable {
     var active: String?
     var profiles: [Profile] = []
+    var api: APIConnection?
 }
 
 struct AccountStore {
@@ -57,21 +58,126 @@ final class Account {
     private var loopback: Loopback?
     private var refresh: Task<Tokens, Error>?
     private var loaded = false
-    private var epoch = UUID()
+    private var revision = UUID()
+    private var epoch = UUID() {
+        didSet { revision = UUID() }
+    }
+    private let store: AccountStore
+
+    init(store: AccountStore = .local) { self.store = store }
     var selectedModel = "" {
         didSet {
+            if oldValue != selectedModel { revision = UUID() }
             if let id = saved.active { UserDefaults.standard.set(selectedModel, forKey: "model." + id) }
         }
     }
 
     var active: Profile? { saved.profiles.first { $0.id == saved.active } }
-    var connected: Bool { active?.tokens != nil }
+    var apiSelected: Bool { saved.active == "api-key" }
+    var connected: Bool { apiSelected ? saved.api != nil : active?.tokens != nil }
+
+    func selection() throws -> ConnectionSelection {
+        guard connected, let id = saved.active, ModelCatalog.validID(selectedModel),
+              models.contains(where: { $0.slug == selectedModel }) else { throw AppError.signedOut }
+        return ConnectionSelection(revision: revision, id: id, model: selectedModel)
+    }
+
+    func require(_ selection: ConnectionSelection) throws {
+        guard revision == selection.revision, saved.active == selection.id, selectedModel == selection.model,
+              connected else { throw AppError.connectionChanged }
+    }
+
+    func token(for selection: ConnectionSelection) async throws -> String {
+        try require(selection)
+        let token = try await accessToken()
+        try require(selection)
+        return token
+    }
+
+    func configureAPI(key: String, model: String) async {
+        load()
+        guard loaded, !busy, refresh == nil else { return }
+        let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        busy = true
+        error = nil
+        defer { busy = false }
+        do {
+            guard ModelCatalog.validKey(key), model.isEmpty || ModelCatalog.validID(model) else {
+                throw AppError.invalidConnection
+            }
+            // Restricted keys can use an explicit model without model-list permission.
+            let catalog = model.isEmpty ? try await OpenAI.models(token: key, api: true) :
+                [ModelOption(slug: model, displayName: model, visibility: "list")]
+            var next = saved
+            next.api = APIConnection(key: key, models: catalog)
+            next.active = "api-key"
+            try store.save(next)
+            saved = next
+            epoch = UUID()
+            models = catalog
+            selectedModel = catalog[0].slug
+        } catch { self.error = displayError(error) }
+    }
+
+    func activateAPI() {
+        guard !busy, refresh == nil, let api = saved.api else { return }
+        do {
+            var next = saved
+            next.active = "api-key"
+            try store.save(next)
+            saved = next
+            epoch = UUID()
+            models = api.models
+            let preferred = UserDefaults.standard.string(forKey: "model.api-key")
+            selectedModel = models.first(where: { $0.slug == preferred })?.slug ?? models.first?.slug ?? ""
+            error = nil
+        } catch { self.error = AppError.storage.localizedDescription }
+    }
+
+    func chooseAPIModel(_ value: String) {
+        let id = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !busy, apiSelected else { return }
+        do {
+            guard ModelCatalog.validID(id) else { throw AppError.invalidConnection }
+            var next = saved
+            if next.api?.models.contains(where: { $0.slug == id }) == false {
+                next.api?.models.append(ModelOption(slug: id, displayName: id, visibility: "list"))
+            }
+            try store.save(next)
+            saved = next
+            models = next.api?.models ?? []
+            selectedModel = id
+            error = nil
+        } catch { self.error = displayError(error) }
+    }
+
+    func forgetAPI() {
+        guard !busy, refresh == nil else { return }
+        do {
+            var next = saved
+            next.api = nil
+            if apiSelected { next.active = next.profiles.first { $0.tokens != nil }?.id }
+            try store.save(next)
+            saved = next
+            epoch = UUID()
+            models = []
+            let preferred = next.active.flatMap { UserDefaults.standard.string(forKey: "model." + $0) }
+            selectedModel = preferred ?? ""
+            error = nil
+        } catch { self.error = AppError.storage.localizedDescription }
+    }
 
     func load() {
         guard !loaded else { return }
         do {
-            saved = try AccountStore.local.load()
+            saved = try store.load()
             loaded = true
+            if apiSelected, let api = saved.api {
+                models = api.models
+                let preferred = UserDefaults.standard.string(forKey: "model.api-key")
+                selectedModel = models.first(where: { $0.slug == preferred })?.slug ?? models.first?.slug ?? ""
+            }
             error = nil
         } catch {
             self.error = AppError.storage.localizedDescription
@@ -80,7 +186,7 @@ final class Account {
 
     func signIn(profile: Profile? = nil) async {
         load()
-        guard loaded, !busy else { return }
+        guard loaded, !busy, refresh == nil else { return }
         busy = true
         error = nil
         isSigningIn = true
@@ -110,7 +216,7 @@ final class Account {
             next.profiles.removeAll { $0.id == grant.client }
             next.profiles.append(Profile(id: grant.client, subject: identity.sub, email: identity.email, tokens: tokens))
             next.active = grant.client
-            try AccountStore.local.save(next)
+            try store.save(next)
             saved = next
             epoch = UUID()
             models = []
@@ -127,7 +233,7 @@ final class Account {
     }
 
     func activate(_ profile: Profile) async {
-        guard !busy else { return }
+        guard !busy, refresh == nil else { return }
         guard profile.tokens != nil else { await signIn(profile: profile); return }
         busy = true
         error = nil
@@ -135,7 +241,7 @@ final class Account {
         do {
             var next = saved
             next.active = profile.id
-            try AccountStore.local.save(next)
+            try store.save(next)
             saved = next
             epoch = UUID()
             models = []
@@ -155,7 +261,7 @@ final class Account {
     }
 
     func signOut() async {
-        guard let profile = active, let tokens = profile.tokens, !busy else { return }
+        guard let profile = active, let tokens = profile.tokens, !busy, refresh == nil else { return }
         busy = true
         error = nil
         defer { busy = false }
@@ -163,7 +269,7 @@ final class Account {
         guard let index = next.profiles.firstIndex(where: { $0.id == profile.id }) else { return }
         next.profiles[index].tokens = nil
         do {
-            try AccountStore.local.save(next)
+            try store.save(next)
             saved = next
             epoch = UUID()
             models = []
@@ -191,6 +297,7 @@ final class Account {
     }
 
     func accessToken() async throws -> String {
+        if apiSelected, let api = saved.api { return api.key }
         guard let profile = active, let tokens = profile.tokens else { throw AppError.signedOut }
         if tokens.expiresAt.timeIntervalSinceNow > 60 { return tokens.accessToken }
         let generation = epoch
@@ -211,7 +318,7 @@ final class Account {
             }
             var next = saved
             next.profiles[index].tokens = refreshed
-            try AccountStore.local.save(next)
+            try store.save(next)
             saved = next
             return refreshed
         }
@@ -221,11 +328,24 @@ final class Account {
     }
 
     private func updateModels() async throws {
+        let generation = epoch
+        let api = apiSelected
         let token = try await accessToken()
-        let options = try await OpenAI.models(token: token)
+        let options = try await OpenAI.models(token: token, api: api)
+        guard generation == epoch else { throw AppError.connectionChanged }
+        var catalog = options
+        if api, ModelCatalog.validID(selectedModel), !catalog.contains(where: { $0.slug == selectedModel }) {
+            catalog.append(ModelOption(slug: selectedModel, displayName: selectedModel, visibility: "list"))
+        }
+        if api {
+            var next = saved
+            next.api?.models = catalog
+            try store.save(next)
+            saved = next
+        }
         let preferred = saved.active.flatMap { UserDefaults.standard.string(forKey: "model." + $0) }
-        models = options
-        selectedModel = options.first(where: { $0.slug == preferred })?.slug ?? options[0].slug
+        models = catalog
+        selectedModel = catalog.first(where: { $0.slug == preferred })?.slug ?? catalog[0].slug
     }
 
     private static func tokenResponse(_ fields: [String: String]) async throws -> TokenResponse {

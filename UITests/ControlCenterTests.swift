@@ -47,3 +47,19 @@ extension ControlCenterTests {
         XCTAssertTrue(connect.waitForExistence(timeout: 10))
     }
 }
+
+extension ControlCenterTests {
+    @MainActor func testPersonalKeyFormRequiresInput() {
+        let app = XCUIApplication()
+        app.launchArguments += ["-AppleLanguages", "(en)"]
+        app.launch()
+        let configure = app.buttons["configure-api"]
+        XCTAssertTrue(configure.waitForExistence(timeout: 10))
+        configure.tap()
+        XCTAssertTrue(app.secureTextFields["api-key"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.textFields["api-model"].exists)
+        XCTAssertFalse(app.buttons["Save"].isEnabled)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(configure.waitForExistence(timeout: 10))
+    }
+}

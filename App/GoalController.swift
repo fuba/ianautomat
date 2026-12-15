@@ -11,10 +11,14 @@ final class GoalController {
     private(set) var current: GoalRun?
     private(set) var history: [GoalRun] = []
     private(set) var error: String?
+    private(set) var screenshot: GoalScreenshot?
+    private(set) var importingImage = false
     private var task: Task<Void, Never>?
     private var generation = UUID()
     private var budget = 0
-    private let workspace = Workspace.local
+    private let workspace: Workspace
+
+    init(workspace: Workspace = .local) { self.workspace = workspace }
 
     var active: Bool { current?.phase.active ?? false }
     var canStart: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.utf8.count <= 16_000 }
@@ -30,14 +34,15 @@ final class GoalController {
                 return run
             }
             if current == nil { current = history.first }
+            if let run = current, run.phase.active { draft = run.goal; screenshot = run.screenshot }
         } catch {
             self.error = AppError.storage.localizedDescription
         }
     }
 
     func start(account: Account) {
-        guard !active, canStart, account.connected, !account.selectedModel.isEmpty else { return }
-        current = GoalRun(goal: draft.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !active, !importingImage, canStart, account.connected, !account.selectedModel.isEmpty else { return }
+        current = GoalRun(goal: draft.trimmingCharacters(in: .whitespacesAndNewlines), screenshot: screenshot)
         budget = min(100, max(1, stepLimit))
         begin(account: account)
     }
@@ -71,6 +76,45 @@ final class GoalController {
         persist(run)
     }
 
+    var canEditImage: Bool { !importingImage && (!active || current?.phase == .waiting) }
+
+    func attachImage(_ read: () async throws -> GoalScreenshot) async {
+        guard canEditImage else { return }
+        let id = generation
+        importingImage = true
+        defer { importingImage = false }
+        do {
+            let image = try await read()
+            guard generation == id else { return }
+            setImage(image)
+        } catch {
+            if generation == id { self.error = AppError.invalidImage.localizedDescription }
+        }
+    }
+
+    func removeImage() {
+        guard canEditImage else { return }
+        setImage(nil)
+    }
+
+    private func setImage(_ image: GoalScreenshot?) {
+        if var run = current, run.phase == .waiting {
+            run.screenshot = image
+            run.imageRequested = false
+            guard persist(run) else { return }
+        }
+        screenshot = image
+        error = nil
+    }
+
+    func answer(_ text: String, account: Account) {
+        guard !importingImage, var run = current else { return }
+        do {
+            try run.answer(text)
+            if persist(run) { resume(account: account) }
+        } catch { self.error = displayError(error) }
+    }
+
     private func begin(account: Account) {
         guard var run = current else { return }
         error = nil
@@ -79,13 +123,19 @@ final class GoalController {
         run.logs.append(String(localized: "Running"))
         guard persist(run) else { return }
         let id = generation
-        let model = account.selectedModel
-        task = Task { [weak self] in
-            await self?.execute(account: account, model: model, id: id)
+        do {
+            let selection = try account.selection()
+            task = Task { [weak self] in
+                await self?.execute(account: account, selection: selection, id: id)
+            }
+        } catch {
+            run.phase = .paused
+            run.logs.append(displayError(error))
+            persist(run)
         }
     }
 
-    private func execute(account: Account, model: String, id: UUID) async {
+    private func execute(account: Account, selection: ConnectionSelection, id: UUID) async {
         var failures = 0
         while !Task.isCancelled, generation == id, var run = current {
             guard budget > 0 else {
@@ -98,24 +148,16 @@ final class GoalController {
             run.steps += 1
             guard persist(run) else { return }
             do {
-                let token = try await account.accessToken()
+                let token = try await account.token(for: selection)
                 try Task.checkCancellation()
                 let language = Bundle.main.preferredLocalizations.first == "ja" ? "Japanese" : "English"
-                let result = try await OpenAI.next(run: run, model: model, token: token, language: language)
+                let result = try await OpenAI.next(run: run, model: selection.model, token: token, language: language)
                 guard generation == id, !Task.isCancelled, let latest = current else { return }
+                try account.require(selection)
                 run = latest
                 run.tokens += result.tokens ?? 0
                 let action = try GoalAction.parse(result.text)
-                if let artifact = action.artifact {
-                    guard run.artifacts.count < 32 else { throw AppError.invalidTool }
-                    if !run.artifacts.contains(where: { $0.kind == artifact.kind && $0.title == artifact.title }) {
-                        run.artifacts.append(artifact)
-                        run.logs.append(String(localized: "Created \(artifact.title)"))
-                    }
-                }
-                if !action.message.isEmpty { run.logs.append(action.message) }
-                if action.action == .done { run.phase = .completed }
-                if action.action == .blocked { run.phase = .blocked }
+                try run.apply(action)
                 failures = 0
                 guard persist(run), run.phase == .running else { return }
             } catch {
@@ -153,7 +195,10 @@ final class GoalController {
     private func persist(_ run: GoalRun) -> Bool {
         do {
             try workspace.save(run)
-            if current?.id == run.id { current = run }
+            if current?.id == run.id {
+                current = run
+                if !run.phase.active { screenshot = nil }
+            }
             if let index = history.firstIndex(where: { $0.id == run.id }) { history[index] = run }
             else { history.insert(run, at: 0) }
             return true
