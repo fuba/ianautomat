@@ -11,7 +11,8 @@ struct IanautomatApp: App {
 
 struct ControlCenter: View {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var account = Account()
+    @State private var account = Account.shared
+    @AppStorage("shortcutNames") private var shortcutNames = ""
     @State private var controller = GoalController()
     @State private var showingSettings = false
     @State private var showingPlan = false
@@ -32,6 +33,19 @@ struct ControlCenter: View {
                 VStack(alignment: .leading, spacing: 24) {
                     composer
                     if !account.connected || account.models.isEmpty { connection }
+                    if let run = controller.current, run.phase == .approval, let operation = run.pending {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(operation.label).font(.headline).textSelection(.enabled)
+                            if !operation.input.isEmpty { Text(operation.input).textSelection(.enabled) }
+                            if operation.kind == .run_shortcut {
+                                Text("The shortcut result will be saved and sent to OpenAI.").font(.callout)
+                            } else if operation.kind == .web_search {
+                                Text("This search opens Google.").font(.callout)
+                            }
+                            Button("Run action") { Task { await controller.launch() } }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
                     if let question = controller.current?.question, controller.current?.phase == .waiting {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(question).textSelection(.enabled)
@@ -123,6 +137,7 @@ struct ControlCenter: View {
         .onChange(of: account.connected && !account.apiSelected, initial: true) { _, plan in
             if plan && !acknowledgedChatGPTPlan { showingPlan = true }
         }
+        .onOpenURL { controller.callback($0, account: account) }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { controller.pause() }
         }
@@ -209,6 +224,8 @@ struct ControlCenter: View {
 
     private var primaryTitle: LocalizedStringKey {
         switch controller.current?.phase {
+        case .approval: "Confirm action"
+        case .external: "Waiting for app"
         case .waiting: "Waiting for your answer"
         case .running: "Pause"
         case .paused: "Resume"
@@ -219,7 +236,7 @@ struct ControlCenter: View {
 
     private var primaryDisabled: Bool {
         if controller.current?.phase == .running { return false }
-        if controller.current?.phase == .waiting { return true }
+        if let phase = controller.current?.phase, phase.active && !phase.resumable { return true }
         return !account.connected || account.models.isEmpty || account.busy || controller.importingImage ||
             (!controller.active && !controller.canStart)
     }
@@ -340,6 +357,15 @@ struct ControlCenter: View {
                     }.disabled(controller.current?.phase == .running || account.busy)
                 }
 
+                Section {
+                    TextField("Shortcut names", text: $shortcutNames, axis: .vertical)
+                        .lineLimit(3...10).autocorrectionDisabled().textInputAutocapitalization(.never)
+                        .accessibilityIdentifier("shortcut-names")
+                } header: {
+                    Text("Shortcuts")
+                } footer: {
+                    Text("Enter installed shortcut names, one per line. Names are shared with OpenAI. Review each action before it runs.")
+                }.disabled(controller.active)
                 Section("Goal") {
                     Stepper("Step limit \(controller.stepLimit)", value: $controller.stepLimit, in: 1...100)
                 }

@@ -50,6 +50,7 @@ struct AccountStore {
 
 @MainActor @Observable
 final class Account {
+    static let shared = Account()
     private(set) var saved = SavedAccounts()
     private(set) var models: [ModelOption] = []
     private(set) var busy = false

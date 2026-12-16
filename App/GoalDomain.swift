@@ -140,7 +140,7 @@ struct Artifact: Codable, Identifiable, Equatable {
 }
 
 struct GoalAction: Decodable {
-    enum Kind: String, Decodable { case note, checklist, calculator, html, ask_user, inspect_screen, done, blocked }
+    enum Kind: String, Decodable { case run_shortcut, maps, web_search, note, checklist, calculator, html, ask_user, inspect_screen, done, blocked }
 
     let action: Kind
     let title: String
@@ -158,6 +158,7 @@ struct GoalAction: Decodable {
               result.items.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.count <= 500 }),
               result.operation.utf8.count <= 16 else { throw AppError.invalidTool }
         switch result.action {
+        case .run_shortcut, .maps, .web_search: break
         case .done, .blocked:
             guard !result.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw AppError.invalidTool
@@ -197,13 +198,15 @@ struct GoalAction: Decodable {
 
 struct GoalRun: Codable, Identifiable, Equatable {
     enum Phase: String, Codable {
-        case running, paused, limited, waiting, stopped, completed, blocked
+        case approval, external, running, paused, limited, waiting, stopped, completed, blocked
 
         var resumable: Bool { self == .paused || self == .limited }
-        var active: Bool { self == .running || self == .waiting || resumable }
+        var active: Bool { self == .approval || self == .external || self == .running || self == .waiting || resumable }
 
         var title: String {
             switch self {
+            case .approval: String(localized: "Confirm action")
+            case .external: String(localized: "Waiting for app")
             case .waiting: String(localized: "Waiting for your answer")
             case .running: String(localized: "Running")
             case .paused: String(localized: "Paused")
@@ -227,10 +230,19 @@ struct GoalRun: Codable, Identifiable, Equatable {
     var dialogue: [GoalExchange]?
     var screenshot: GoalScreenshot?
     var imageRequested: Bool?
+    var shortcuts: [String]?
+    var pending: Automation?
+    var operations: [Automation]?
 
     var needsImage: Bool { screenshot.map { $0.needsImage || imageRequested == true } ?? false }
 
     mutating func apply(_ action: GoalAction) throws {
+        switch action.action {
+        case .run_shortcut, .maps, .web_search:
+            try propose(action)
+            return
+        default: break
+        }
         if let artifact = action.artifact {
             guard artifacts.count < 32 else { throw AppError.invalidTool }
             if !artifacts.contains(where: { $0.kind == artifact.kind && $0.title == artifact.title }) {

@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 @MainActor @Observable
 final class GoalController {
@@ -42,7 +43,8 @@ final class GoalController {
 
     func start(account: Account) {
         guard !active, !importingImage, canStart, account.connected, !account.selectedModel.isEmpty else { return }
-        current = GoalRun(goal: draft.trimmingCharacters(in: .whitespacesAndNewlines), screenshot: screenshot)
+        current = GoalRun(goal: draft.trimmingCharacters(in: .whitespacesAndNewlines), screenshot: screenshot,
+                          shortcuts: Automation.names(UserDefaults.standard.string(forKey: "shortcutNames") ?? ""))
         budget = min(100, max(1, stepLimit))
         begin(account: account)
     }
@@ -58,9 +60,33 @@ final class GoalController {
     func stop() {
         guard var run = current, run.phase.active else { return }
         cancel()
+        run.pending = nil
         run.phase = .stopped
         run.logs.append(String(localized: "Stopped"))
         persist(run)
+    }
+
+    func launch() async {
+        guard var run = current, run.phase == .approval, let operation = run.pending else { return }
+        do {
+            let url = try run.beginAutomation()
+            guard persist(run) else { return }
+            let opened = await UIApplication.shared.open(url)
+            guard current?.pending?.nonce == operation.nonce, current?.phase == .external else { return }
+            if opened && operation.kind == .run_shortcut { return }
+            run.pending = nil
+            run.phase = opened ? .completed : .blocked
+            run.logs.append(opened ? String(localized: "Opened") : String(localized: "Could not open app."))
+            persist(run)
+        } catch { self.error = displayError(error) }
+    }
+
+    func callback(_ url: URL, account: Account) {
+        if current == nil { load() }
+        guard var run = current, run.acceptCallback(url), persist(run) else { return }
+        if run.phase == .paused && budget > 0 && !account.busy && !account.models.isEmpty {
+            resume(account: account)
+        }
     }
 
     func resume(account: Account) {
